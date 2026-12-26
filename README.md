@@ -109,8 +109,7 @@ importable on the machine. It builds an ad-hoc signed `dist/Philon.app` with the
 A version number here describes this application, and moves when this
 application changes. It does not track the source project: each releases when
 it has something to release, so the two numbers drift apart on purpose rather
-than one being bumped to match a fix it does not contain. This port is 0.2.3
-while Philon is 0.2.2.
+than one being bumped to match a fix it does not contain.
 
 What does have to match is the engine contract and the IR version. The engine
 contract remains at 0.2.0. The IR is at **0.5.0** in both projects: it gained
@@ -125,6 +124,24 @@ A cache entry is named after the IR version it holds, so an entry written
 against an older shape is never reached rather than being read and rejected. An
 entry that cannot be read back is recomputed from the source: reuse is an
 optimisation, and a broken optimisation must not be able to refuse a document.
+
+**0.2.7** — Text from a page can no longer become live markup in an HTML or Markdown export
+or a formula in a CSV one, and a page that declares an enormous size is drawn
+within bounds instead of taking the memory it asks for. Pillow, pypdf and
+pypdfium2, which read the documents, are updated past their published
+advisories.
+
+An edit to a recovered table or formula reaches the exported files; it used to
+be recorded and left out of them. Failed text recognition is not remembered as
+the answer, a copy of a file keeps its own name, and one malformed page or link
+no longer costs the rest of the document. Conversion is faster, mostly because
+previews are no longer compressed at the slowest setting.
+
+An item paused or cancelled while a batch runs is not converted, and the queue
+keeps its order. The source preview and its arrows show the right page when only
+some pages were converted. A repair that finishes after another document was
+opened changes only its own. Page text and file names are shown as written. The
+packaged application carries its own icon.
 
 **0.2.3** — Packaging builds from the project virtual environment instead of
 whatever interpreter is on `PATH`. PyInstaller collects what it can import, so

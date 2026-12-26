@@ -5,7 +5,7 @@
 set -euo pipefail
 
 ROOT_DIR="${0:A:h:h}"
-APP_VERSION="0.2.6"
+APP_VERSION="0.2.7"
 cd "${ROOT_DIR}"
 
 # Build from a project virtual environment rather than whatever interpreter is
@@ -27,6 +27,7 @@ swiftc -O -framework Vision -framework AppKit engine/vision_ocr.swift -o engine/
 # bare "Philon" default.
 "${VENV}/bin/python" -m PyInstaller --noconfirm --clean --windowed --name Philon \
   --osx-bundle-identifier com.tsevis.philon-python \
+  --icon philon_desktop/assets/AppIcon.icns \
   --add-data "engine/model-manifest.json:engine" \
   --add-data "engine/dist/philon-vision-ocr:engine/dist" \
   --add-data "philon_desktop/assets:philon_desktop/assets" \
