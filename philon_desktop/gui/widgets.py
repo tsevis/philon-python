@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 from typing import Any, Callable
 
 from . import theme
@@ -63,19 +64,26 @@ def transparent(widget: QWidget) -> QWidget:
     return widget
 
 
+def plain_tooltip(text: str) -> str:
+    """Tooltips have no plain-text mode, so text that looks like markup is escaped."""
+    return f"<span>{html.escape(text)}</span>" if text else ""
+
+
 class ElidedLabel(QLabel):
     """A single-line label that preserves the full value in its tooltip."""
 
     def __init__(self, text: str = "") -> None:
         self._full_text = text
-        super().__init__(text)
+        super().__init__()
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        super().setText(text)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.setMinimumWidth(0)
-        self.setToolTip(text)
+        self.setToolTip(plain_tooltip(text))
 
     def setText(self, text: str) -> None:
         self._full_text = text
-        self.setToolTip(text)
+        self.setToolTip(plain_tooltip(text))
         self._refresh_text()
 
     def full_text(self) -> str:
@@ -224,6 +232,7 @@ class Banner(QFrame):
         icon_color = t["error_banner_text"] if kind == "error" else t["notice_banner_text"]
         layout.addWidget(Icon(icon_name, 19 if kind == "error" else 18, icon_color, "fill"))
         self.message = QLabel("")
+        self.message.setTextFormat(Qt.TextFormat.PlainText)
         self.message.setWordWrap(True)
         theme.font(self.message, 13)
         layout.addWidget(self.message, 1)

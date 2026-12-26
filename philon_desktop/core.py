@@ -231,7 +231,7 @@ class LocalStore:
 
     def batch_items(self, batch_id: str) -> list[dict[str, Any]]:
         with self.connection() as db:
-            rows = db.execute("SELECT * FROM batch_items WHERE batch_id=? ORDER BY created_at", (batch_id,)).fetchall()
+            rows = db.execute("SELECT * FROM batch_items WHERE batch_id=? ORDER BY created_at, rowid", (batch_id,)).fetchall()
         return [{**dict(row), "result": json.loads(row["result"]) if row["result"] else None} for row in rows]
 
     def set_item_state(self, item_id: str, state: str) -> None:
@@ -251,9 +251,11 @@ class LocalStore:
         with self.connection() as db:
             db.execute("UPDATE batch_jobs SET requested_state=?, updated_at=? WHERE id=?", (state, utc_now(), batch_id))
 
-    def mark_item_running(self, item_id: str) -> None:
+    def mark_item_running(self, item_id: str) -> bool:
+        """Claim a queued item; False when it was paused or cancelled meanwhile."""
         with self.connection() as db:
-            db.execute("UPDATE batch_items SET status='running', error=NULL, updated_at=? WHERE id=?", (utc_now(), item_id))
+            claimed = db.execute("UPDATE batch_items SET status='running', error=NULL, updated_at=? WHERE id=? AND status='queued'", (utc_now(), item_id))
+            return claimed.rowcount == 1
 
     def finish_item(self, item_id: str, result: dict[str, Any] | None, error: str | None) -> None:
         state = result.get("status", "completed") if result else "failed"
@@ -331,9 +333,8 @@ class PhilonService:
             requested = self.store.batch(batch_id).get("requested_state")
             if requested in {"paused", "cancelled"}:
                 break
-            if item["status"] != "queued":
+            if not self.store.mark_item_running(item["id"]):
                 continue
-            self.store.mark_item_running(item["id"])
             if progress:
                 progress({"current": index + 1, "total": total, "percent": round(index / total * 100), "stage": "starting", "message": f"Starting {Path(item['source_path']).name}", "source_path": item["source_path"]})
             try:

@@ -8,7 +8,7 @@ style sheets composite rgba the same way the browser does.
 
 from __future__ import annotations
 
-from .qt import QColor, QFont, QFontDatabase, QGraphicsDropShadowEffect, QGuiApplication, QLabel, QWidget
+from .qt import QColor, QFont, QFontDatabase, QGraphicsDropShadowEffect, QGuiApplication, QLabel, QWidget, Qt
 
 # The Continue button's green is the application accent. Two values, not one:
 # the mint reads well as a fill, but as type on a white panel it falls to about
@@ -306,7 +306,10 @@ def drop_shadow(widget: QWidget, blur: int, dy: int, color: str = "rgba(0,0,0,.0
 
 
 def label(text: str, object_name: str = "", size: int = 13, weight: int = 400, color: str = "", letter_spacing: float | None = None) -> QLabel:
-    value = QLabel(text)
+    value = QLabel()
+    # Labels carry file names and page text, which must never be read as markup.
+    value.setTextFormat(Qt.TextFormat.PlainText)
+    value.setText(text)
     if object_name:
         value.setObjectName(object_name)
     font(value, size, weight, letter_spacing)

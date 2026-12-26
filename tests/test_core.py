@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from philon_desktop.core import (
     DEFAULT_OUTPUTS, OUTPUTS, LocalStore, PhilonService,
@@ -26,6 +27,34 @@ class LocalStoreTest(unittest.TestCase):
             store.mark_item_running(item["id"])
             recovered = LocalStore(Path(directory))
             self.assertEqual(recovered.batch_items(batch_id)[0]["status"], "queued")
+
+    def test_the_queue_keeps_its_order_when_an_item_is_paused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = LocalStore(Path(directory))
+            paths = [f"/tmp/{name}.pdf" for name in "abcd"]
+            batch_id = store.create_batch(paths, "Fast", "use", ["ir"])
+            store.set_item_state(store.batch_items(batch_id)[2]["id"], "paused")
+            self.assertEqual([item["source_path"] for item in store.batch_items(batch_id)], paths)
+
+    def test_an_item_cancelled_or_paused_during_the_run_is_not_converted(self):
+        for state in ("cancelled", "paused"):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as directory:
+                service = PhilonService(Path(directory))
+                batch_id = service.create_batch(["/tmp/a.pdf", "/tmp/b.pdf", "/tmp/c.pdf"], "Fast", "use", ["ir"])
+                second = service.store.batch_items(batch_id)[1]["id"]
+                converted = []
+
+                def convert(request, _progress=None, *, converted=converted, service=service, second=second, state=state):
+                    converted.extend(request["config"]["input_paths"])
+                    if len(converted) == 1:
+                        service.store.set_item_state(second, state)
+                    return {"results": [{"status": "completed", "warnings": []}], "failures": []}
+
+                with mock.patch("philon_desktop.core.engine.action_convert", convert):
+                    service.run_batch(batch_id)
+                self.assertEqual(converted, ["/tmp/a.pdf", "/tmp/c.pdf"])
+                self.assertEqual([item["status"] for item in service.store.batch_items(batch_id)],
+                                 ["completed", state, "completed"])
 
     def test_clear_jobs_removes_history_and_reports_the_count(self):
         with tempfile.TemporaryDirectory() as directory:

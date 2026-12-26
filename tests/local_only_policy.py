@@ -19,6 +19,7 @@ SOURCES = [
     # than a file nobody remembered to scan.
     ROOT / "engine" / "model_fetch.py",
     ROOT / "philon_desktop" / "core.py",
+    ROOT / "philon_desktop" / "documents.py",
     ROOT / "philon_desktop" / "app.py",
     *sorted((ROOT / "philon_desktop" / "gui").glob("*.py")),
     ROOT / "philon_launcher.py",

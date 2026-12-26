@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from ..documents import page_id_at, page_position
 from . import theme
 from .phosphor import Icon, pixmap
 from .widgets import ElidedLabel, eyebrow, hbox, vbox
@@ -62,7 +63,7 @@ class PageCanvas(QWidget):
 class SourcePanel(QFrame):
     """Everything the source column shows, from header to footer controls."""
 
-    page_selected = Signal(int)
+    page_selected = Signal(str)
 
     def __init__(self) -> None:
         super().__init__()
@@ -70,6 +71,7 @@ class SourcePanel(QFrame):
         self.path: str | None = None
         self.document: dict[str, Any] | None = None
         self.selected_block: dict[str, Any] | None = None
+        self.blank_page_id: str | None = None
         self.zoom: float | str = "fit"
         t = theme.tokens()
         layout = vbox(self, (14, 14, 14, 14), 12)
@@ -105,6 +107,7 @@ class SourcePanel(QFrame):
         paper_layout.addWidget(self.canvas_frame, 1)
 
         self.paper_text = QLabel("No source loaded.")
+        self.paper_text.setTextFormat(Qt.TextFormat.PlainText)
         self.paper_text.setWordWrap(True)
         self.paper_text.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         theme.serif_font(self.paper_text, 13)
@@ -150,7 +153,7 @@ class SourcePanel(QFrame):
         self.page_controls = QFrame()
         self.page_controls.setObjectName("MiniControls")
         page_layout = hbox(self.page_controls, (2, 2, 2, 2), 5)
-        self.previous_button = self._mini_button("", lambda: self.page_selected.emit(self.current_page() - 1))
+        self.previous_button = self._mini_button("", lambda: self._show_page(self.current_position() - 1))
         self.previous_button.setIcon(pixmap("CaretLeft", 14, t["accent_text"]))
         self.previous_button.setIconSize(QSize(14, 14))
         page_layout.addWidget(self.previous_button)
@@ -158,7 +161,7 @@ class SourcePanel(QFrame):
         self.page_label.setMinimumWidth(76)
         self.page_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         page_layout.addWidget(self.page_label)
-        self.next_button = self._mini_button("", lambda: self.page_selected.emit(self.current_page() + 1))
+        self.next_button = self._mini_button("", lambda: self._show_page(self.current_position() + 1))
         self.next_button.setIcon(pixmap("CaretRight", 14, t["accent_text"]))
         self.next_button.setIconSize(QSize(14, 14))
         page_layout.addWidget(self.next_button)
@@ -179,9 +182,10 @@ class SourcePanel(QFrame):
         return button
 
     # -- state -------------------------------------------------------------
-    def set_source(self, path: str | None, document: dict[str, Any] | None, selected_block: dict[str, Any] | None) -> None:
+    def set_source(self, path: str | None, document: dict[str, Any] | None, selected_block: dict[str, Any] | None, blank_page_id: str | None = None) -> None:
         page_turn = self.document is document and document is not None
         self.path, self.document, self.selected_block = path, document, selected_block
+        self.blank_page_id = blank_page_id
         if not page_turn:
             self.zoom = "fit"
         self.title.setText(Path(path).name if path else "No source selected")
@@ -190,27 +194,26 @@ class SourcePanel(QFrame):
         self._refresh_preview()
         self._refresh_footer()
 
-    def current_page(self) -> int:
-        if not self.document:
-            return 1
-        block = self.selected_block or (self.document.get("blocks") or [{}])[0]
-        page_id = str(block.get("page", "page-1"))
-        try:
-            return int(page_id.rsplit("-", 1)[-1])
-        except ValueError:
-            return 1
+    def current_position(self) -> int:
+        block = self.selected_block or ((self.document or {}).get("blocks") or [{}])[0]
+        return page_position(self.document, self.blank_page_id or block.get("page"))
+
+    def _show_page(self, position: int) -> None:
+        page_id = page_id_at(self.document, position)
+        if page_id:
+            self.page_selected.emit(page_id)
 
     def _page_record(self) -> dict[str, Any]:
         pages = self.document.get("pages", []) if self.document else []
-        return next((page for page in pages if page.get("number") == self.current_page()), pages[0] if pages else {})
+        return pages[self.current_position()] if pages else {}
 
     def _asset_path(self) -> Path | None:
         if not self.document:
             return None
         assets = self.document.get("outputs", {}).get("assets") or []
-        number = self.current_page()
-        if isinstance(assets, list) and len(assets) >= number:
-            candidate = Path(str(assets[number - 1]))
+        position = self.current_position()
+        if isinstance(assets, list) and len(assets) > position:
+            candidate = Path(str(assets[position]))
             if candidate.exists():
                 return candidate
         return None
@@ -239,10 +242,10 @@ class SourcePanel(QFrame):
             self.canvas_frame.hide()
             self.paper_text.show()
             blocks = (self.document or {}).get("blocks") or []
-            page_id = f"page-{self.current_page()}"
-            page_blocks = [block for block in blocks if str(block.get("page")) == page_id] or blocks
+            page_id = str(self._page_record().get("id"))
+            page_blocks = [block for block in blocks if str(block.get("page")) == page_id] or ([] if self.blank_page_id else blocks)
             lines = "\n\n".join(block.get("text", "") for block in page_blocks)
-            self.paper_text.setText(lines.split("\n\n", 1)[0][:400] + ("\n\n" + "\n".join(lines.split("\n")[1:22]) if "\n" in lines else "") if lines else "No source loaded.")
+            self.paper_text.setText(lines.split("\n\n", 1)[0][:400] + ("\n\n" + "\n".join(lines.split("\n")[1:22]) if "\n" in lines else "") if lines else ("No text was recovered on this page." if self.blank_page_id else "No source loaded."))
         t = theme.tokens()
         if self.document:
             region = self._region_fraction()
@@ -251,7 +254,7 @@ class SourcePanel(QFrame):
             space = str((self.selected_block or {}).get("bbox", {}).get("coordinate_space", "")).replace("-", " ")
             label = "Cache evidence reused" if self.document.get("cache_hit") else (f"Measured p{page_number} · {space}" if region else "No measured source region")
             self.overlay_left.setText(label.upper())
-            block = self.selected_block or ((self.document.get("blocks") or [None])[0])
+            block = None if self.blank_page_id else self.selected_block or ((self.document.get("blocks") or [None])[0])
             confidence = round(float(block.get("source", {}).get("confidence", 0)) * 100) if block else 0
             self.overlay_right.setText(f"{confidence}% BLOCK CONFIDENCE" if block else "")
         else:
@@ -267,7 +270,7 @@ class SourcePanel(QFrame):
         self.footer_note.setVisible(not (self.document and multi))
         self.footer_note.setText("Original never altered" if self.path else "PDF and image files only")
         if multi:
-            number = self.current_page()
+            number = self.current_position() + 1
             self.page_label.setText(f"Page {number} of {len(pages)}")
             self.previous_button.setEnabled(number > 1)
             self.next_button.setEnabled(number < len(pages))

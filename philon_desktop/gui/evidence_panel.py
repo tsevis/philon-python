@@ -7,7 +7,7 @@ from typing import Any
 
 from . import theme
 from .phosphor import Icon, pixmap
-from .widgets import ElidedLabel, count_pill, eyebrow, hbox, make_button, transparent, vbox
+from .widgets import ElidedLabel, count_pill, eyebrow, hbox, make_button, plain_tooltip, transparent, vbox
 from .qt import (
     QDesktopServices,
     QFrame,
@@ -344,7 +344,7 @@ class EvidencePanel(QFrame):
         card.setObjectName("AssetCard")
         card.setFixedWidth(92)
         card.setCursor(Qt.CursorShape.PointingHandCursor)
-        card.setToolTip(f"Open {asset.get('original_name', '')}")
+        card.setToolTip(plain_tooltip(f"Open {asset.get('original_name', '')}"))
         layout = vbox(card, (5, 5, 5, 5), 4)
         thumbnail = QLabel()
         thumbnail.setFixedHeight(58)
