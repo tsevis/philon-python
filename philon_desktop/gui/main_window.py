@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..core import DEFAULT_OUTPUTS, OUTPUTS, PROFILES, PhilonService
+from ..documents import first_block_id, with_replaced_block
 from . import theme
 from .batch_view import BatchView
 from .evidence_panel import EvidencePanel
@@ -64,6 +65,8 @@ class MainWindow(QMainWindow):
         self.single_path: str | None = None
         self.result: dict[str, Any] | None = None
         self.selected_block_id: str | None = None
+        # Set while the person is on a converted page that has no blocks.
+        self.blank_page_id: str | None = None
         self.batch_id: str | None = self.service.store.latest_batch_id()
         self.batch_items: list[dict[str, Any]] = []
         self.batch_preflight: dict[str, dict[str, Any]] = {}
@@ -354,7 +357,7 @@ class MainWindow(QMainWindow):
         single = self.job_tabs.value() == "Single Job"
         self.workspace_stack.setCurrentIndex(0 if single else 1)
         document = self.active_document()
-        self.source_panel.set_source(self.single_path, document, self._selected_block())
+        self.source_panel.set_source(self.single_path, document, self._selected_block(), self.blank_page_id)
         self.output_panel.set_document(document, self.selected_block_id)
         self.evidence_panel.set_document(document, self.selected_block_id)
         self.batch_view.set_state(self.batch_items, self.batch_preflight, self.result if self.result and self.result.get("batch_id") else None)
@@ -368,14 +371,17 @@ class MainWindow(QMainWindow):
 
     def _select_block(self, block_id: str) -> None:
         self.selected_block_id = block_id
+        self.blank_page_id = None
         self._refresh_workspace()
 
-    def _select_page(self, page_number: int) -> None:
+    def _select_page(self, page_id: str) -> None:
         document = self.active_document()
         if not document:
             return
-        target = next((block for block in document.get("blocks", []) if str(block.get("page")) == f"page-{page_number}"), None)
-        self.selected_block_id = str(target.get("id")) if target else None
+        block_id = first_block_id(document, page_id)
+        # A page with no blocks is only shown: the block under review stays selected.
+        self.selected_block_id = block_id or self.selected_block_id
+        self.blank_page_id = None if block_id else page_id
         self._refresh_workspace()
 
     # -- workers -----------------------------------------------------------
@@ -404,6 +410,7 @@ class MainWindow(QMainWindow):
             self.single_path = path
             self.result = None
             self.selected_block_id = None
+            self.blank_page_id = None
             self.error_banner.hide()
             self._refresh_workspace()
 
@@ -446,6 +453,7 @@ class MainWindow(QMainWindow):
     def _conversion_finished(self, payload: dict[str, Any]) -> None:
         self.result = payload
         self.selected_block_id = None
+        self.blank_page_id = None
         document = self.active_document()
         if document and self.job_tabs.value() == "Single Job":
             self.single_path = document.get("source_path", self.single_path)
@@ -479,7 +487,7 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self.show_error(str(exc))
             return
-        self._replace_block(reply.get("block"))
+        self._replace_block(document["outputs"]["ir"], reply.get("block"))
         self.show_notice(
             "Edit recorded locally. The native candidate remains retained." if action == "edit"
             else "Selected candidate applied locally. Its provenance remains retained." if action == "restore_candidate"
@@ -490,23 +498,20 @@ class MainWindow(QMainWindow):
         if not document:
             return
         enabled = list(self.preferences.get("enabled_model_ids") or [])
+        ir_path = document["outputs"]["ir"]
         self._spawn("repair", "repair", "Preparing the selected source region",
-                    lambda progress: self.service.request_repair(document["outputs"]["ir"], block_id, repair_mode, progress, enabled_model_ids=enabled),
+                    lambda progress: (ir_path, self.service.request_repair(ir_path, block_id, repair_mode, progress, enabled_model_ids=enabled)),
                     self._repair_finished)
 
-    def _repair_finished(self, reply: dict[str, Any]) -> None:
-        self._replace_block(reply.get("block"))
+    def _repair_finished(self, outcome: tuple[str, dict[str, Any]]) -> None:
+        ir_path, reply = outcome
+        self._replace_block(ir_path, reply.get("block"))
         if reply.get("message"):
             self.show_notice(str(reply["message"]))
 
-    def _replace_block(self, replacement: dict[str, Any] | None) -> None:
-        document = self.active_document()
-        if not replacement or not document or not self.result:
-            self._refresh_workspace()
-            return
-        blocks = [replacement if str(item.get("id")) == str(replacement.get("id")) else item for item in document["blocks"]]
-        results = [{**item, "blocks": blocks} if item is document else item for item in self.result["results"]]
-        self.result = {**self.result, "results": results}
+    def _replace_block(self, ir_path: str, replacement: dict[str, Any] | None) -> None:
+        if replacement and self.result:
+            self.result = with_replaced_block(self.result, ir_path, replacement)
         self._refresh_workspace()
 
     # -- batch -------------------------------------------------------------
@@ -634,6 +639,7 @@ class MainWindow(QMainWindow):
     def _history_job_opened(self, payload: dict[str, Any]) -> None:
         self.result = payload
         self.selected_block_id = None
+        self.blank_page_id = None
         document = self.active_document()
         self.single_path = (document or {}).get("source_path")
         self.show_view("workspace")
@@ -704,6 +710,7 @@ class MainWindow(QMainWindow):
             "single_path": self.single_path,
             "result": self.result,
             "selected_block_id": self.selected_block_id,
+            "blank_page_id": self.blank_page_id,
             "batch_preflight": self.batch_preflight,
             "health": self.health,
             "profile": self.profile,
@@ -717,6 +724,7 @@ class MainWindow(QMainWindow):
         self.single_path = state.get("single_path")
         self.result = state.get("result")
         self.selected_block_id = state.get("selected_block_id")
+        self.blank_page_id = state.get("blank_page_id")
         self.batch_preflight = dict(state.get("batch_preflight") or {})
         self.health = state.get("health")
         self.profile = str(state.get("profile") or self.profile)

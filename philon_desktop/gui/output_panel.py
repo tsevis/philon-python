@@ -114,6 +114,7 @@ class RenderedDocument(QFrame):
         self.blocks = {}
         for block in document.get("blocks", []):
             view = BlockView(str(block.get("id")))
+            view.setTextFormat(Qt.TextFormat.PlainText)
             kind, text = block.get("type"), block.get("text", "")
             if kind == "heading":
                 level = min(4, max(1, block.get("level") or 2))
@@ -129,6 +130,7 @@ class RenderedDocument(QFrame):
                         for row in rows[1:]
                     )
                     theme.font(view, 13)
+                    view.setTextFormat(Qt.TextFormat.RichText)
                     view.setText(f"<table width='100%' cellspacing='0'><tr>{header}</tr>{body}</table>")
                 else:
                     theme.serif_font(view, 16)
@@ -139,6 +141,7 @@ class RenderedDocument(QFrame):
                 view.setText(text)
             elif kind == "caption":
                 theme.serif_font(view, 13)
+                view.setTextFormat(Qt.TextFormat.RichText)
                 view.setText(f"<span style='color:#6e6e73'>{html.escape(text)}</span>")
             else:
                 theme.serif_font(view, 16)
