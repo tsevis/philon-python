@@ -60,6 +60,11 @@ MODEL_MANIFEST_PATH = Path(__file__).with_name("model-manifest.json")
 # Extra directories searched for a pack's `discovery_names`, separated by os.pathsep.
 EXTRA_MODEL_DIRS_ENV = "PHILON_EXTRA_MODEL_DIRS"
 VISION_HELPER: Path | None = None
+#: How long one recognition may take. macOS prepares its recognition models the
+#: first time it meets a newly installed helper, which takes far longer than any
+#: page after it. A limit fitted to ordinary pages gave up on the first scan
+#: after every update.
+VISION_TIMEOUT_SECONDS = 300
 
 
 @dataclass
@@ -567,7 +572,7 @@ def markdown_table_cell(value: str) -> str:
     A recovered cell is whatever the page put in it, and a pipe inside one
     would silently split it into two columns and misalign every row after it.
     """
-    return str(value).replace("\\", "\\\\").replace("|", "\\|")
+    return escape_page_markdown(str(value).replace("\\", "\\\\").replace("|", "\\|"))
 
 
 def markdown_table_grid(rows: list[list[str]],
@@ -1732,19 +1737,21 @@ def measure_link_anchors(textpage: Any, extracted_text: str, leading_trim: int, 
     boxes = page_character_boxes(textpage)
     if boxes is None:
         return []
+    # Whitespace is never part of a link. A line break sitting just inside
+    # a rectangle would otherwise be carried into the anchor, which the
+    # machine outputs record verbatim. Measured once: the page's characters do
+    # not change from one annotation to the next.
+    centres = [
+        (index, (box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
+        for index, box in enumerate(boxes)
+        if box and not extracted_text[index : index + 1].isspace()
+    ]
     anchors: list[dict[str, Any]] = []
     for annotation in annotations:
         rect = annotation.get("rect")
         if not rect:
             continue
-        # Whitespace is never part of a link. A line break sitting just inside
-        # the rectangle would otherwise be carried into the anchor, which the
-        # machine outputs record verbatim.
-        covered = [
-            index for index, box in enumerate(boxes)
-            if box and not extracted_text[index : index + 1].isspace()
-            and rect_contains_point(rect, (box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
-        ]
+        covered = [index for index, x, y in centres if rect_contains_point(rect, x, y)]
         if not covered:
             anchors.append({"uri": annotation["uri"], "start": None, "end": None, "text": "", "bbox": None})
             continue
@@ -1767,34 +1774,50 @@ def measure_link_anchors(textpage: Any, extracted_text: str, leading_trim: int, 
     return anchors
 
 
+def link_annotation(annotation: Any) -> dict[str, Any] | None:
+    """One declared link and its rectangle, or None for anything else."""
+    item = annotation.get_object() if hasattr(annotation, "get_object") else annotation
+    if not hasattr(item, "get") or item.get("/Subtype") != "/Link":
+        return None
+    action = item.get("/A") or {}
+    if hasattr(action, "get_object"):
+        action = action.get_object()
+    uri = action.get("/URI") if hasattr(action, "get") else None
+    rectangle = item.get("/Rect")
+    if not uri or not rectangle or len(rectangle) != 4:
+        return None
+    left, bottom, right, top = (float(value) for value in rectangle)
+    return {
+        "uri": str(uri),
+        "rect": (min(left, right), min(bottom, top), max(left, right), max(bottom, top)),
+    }
+
+
 def pdf_link_annotations(path: Path, page_count: int) -> list[list[dict[str, Any]]]:
-    """Read each page's declared link rectangles, in the page's own frame."""
+    """Read each page's declared link rectangles, in the page's own frame.
+
+    A malformed annotation is skipped by itself. It must not take the links of
+    every page after it along with it.
+    """
     per_page: list[list[dict[str, Any]]] = [[] for _ in range(page_count)]
     try:
         from pypdf import PdfReader  # type: ignore
 
-        reader = PdfReader(str(path), strict=False)
-        for index, page in enumerate(reader.pages[:page_count]):
-            found: list[dict[str, Any]] = []
-            for annotation in page.get("/Annots") or []:
-                item = annotation.get_object() if hasattr(annotation, "get_object") else annotation
-                if not hasattr(item, "get") or item.get("/Subtype") != "/Link":
-                    continue
-                action = item.get("/A") or {}
-                if hasattr(action, "get_object"):
-                    action = action.get_object()
-                uri = action.get("/URI") if hasattr(action, "get") else None
-                rectangle = item.get("/Rect")
-                if not uri or not rectangle or len(rectangle) != 4:
-                    continue
-                left, bottom, right, top = (float(value) for value in rectangle)
-                found.append({
-                    "uri": str(uri),
-                    "rect": (min(left, right), min(bottom, top), max(left, right), max(bottom, top)),
-                })
-            per_page[index] = found
+        pages = PdfReader(str(path), strict=False).pages[:page_count]
     except Exception:
-        pass
+        return per_page
+    for index in range(len(pages)):
+        try:
+            annotations = list(pages[index].get("/Annots") or [])
+        except Exception:
+            continue
+        for annotation in annotations:
+            try:
+                link = link_annotation(annotation)
+            except Exception:
+                continue
+            if link:
+                per_page[index].append(link)
     return per_page
 
 
@@ -1830,35 +1853,67 @@ def anchored_spans(reading_text: str, links: list[dict[str, Any]]) -> list[tuple
                 placed.append((span[0], span[1], str(link["uri"])))
                 break
             position = reading_text.find(anchor, position + 1)
-    return sorted(placed, reverse=True)
+    return sorted(placed)
+
+
+def escape_markdown_html(text: str) -> str:
+    """Keep a page's own angle brackets from becoming live HTML in Markdown.
+
+    Markdown passes raw HTML through, so words a page prints as `<img onerror=`
+    would run wherever the export is rendered. Only a bracket that could open a
+    tag is touched: "a < b" stays as the source wrote it. An entity rather than
+    a backslash, because a backslash already in the text would cancel it.
+    """
+    return re.sub(r"<(?=[A-Za-z/!?])", "&lt;", text)
+
+
+def escape_page_markdown(text: str) -> str:
+    """Page text as Markdown that shows it, and does nothing else.
+
+    Besides raw HTML, a page can print Markdown's own link syntax. Philon makes
+    links only from the ones a PDF declares, so `[x](javascript:...)` in the
+    words of a page must stay words.
+    """
+    return re.sub(r"\](?=[(:])", "&#93;", escape_markdown_html(text))
+
+
+def markdown_link_target(uri: str) -> str:
+    """A link target no character of which can end the target early."""
+    safe = re.sub(r"[\s<>\\\x00-\x1f\x7f]", lambda found: "".join(f"%{byte:02X}" for byte in found.group(0).encode("utf-8")), uri)
+    return f"<{safe}>" if re.search(r"[()]", safe) else safe
 
 
 def anchor_links_markdown(reading_text: str, links: list[dict[str, Any]]) -> str:
-    """Turn measured anchors into Markdown links, right to left so offsets hold."""
+    """Turn measured anchors into Markdown links, escaping everything around them."""
+    parts: list[str] = []
+    position = 0
     for begin, finish, uri in anchored_spans(reading_text, links):
         label = reading_text[begin:finish].replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
-        target = f"<{uri}>" if re.search(r"[\s()<>]", uri) else uri
-        reading_text = reading_text[:begin] + f"[{label}]({target})" + reading_text[finish:]
-    return reading_text
+        before = escape_page_markdown(reading_text[position:begin])
+        # "Look!" running straight into a link would make the link an image,
+        # fetched from its host as soon as the export is opened.
+        parts.append(before[:-1] + "&#33;" if before.endswith("!") else before)
+        parts.append(f"[{escape_markdown_html(label)}]({markdown_link_target(uri)})")
+        position = finish
+    parts.append(escape_page_markdown(reading_text[position:]))
+    return "".join(parts)
 
 
-def anchor_links_html(escaped_text: str, reading_text: str, links: list[dict[str, Any]]) -> str:
-    """Turn measured anchors into HTML links in already-escaped text.
+def anchor_links_html(reading_text: str, links: list[dict[str, Any]]) -> str:
+    """Escape a block's text, turning its measured anchors into HTML links.
 
-    The spans are found in the unescaped reading text and re-escaped piecewise,
-    so an escape sequence can never be split down the middle.
+    Each piece is escaped as it is taken from the unescaped text. The anchors
+    were once inserted first and then recognised again by their markup, which
+    let a page that printed the same markup have it passed through unescaped.
     """
-    spans = anchored_spans(reading_text, links)
-    if not spans:
-        return escaped_text
-    result = reading_text
-    for begin, finish, uri in spans:
-        label = html.escape(result[begin:finish])
-        target = html.escape(uri, quote=True)
-        result = result[:begin] + f'<a href="{target}" rel="noopener noreferrer">{label}</a>' + result[finish:]
-    # Escape everything that is not one of the anchors just inserted.
-    parts = re.split(r"(<a href=\"[^\"]*\" rel=\"noopener noreferrer\">.*?</a>)", result, flags=re.DOTALL)
-    return "".join(part if part.startswith("<a href=") else html.escape(part) for part in parts)
+    parts: list[str] = []
+    position = 0
+    for begin, finish, uri in anchored_spans(reading_text, links):
+        parts.append(html.escape(reading_text[position:begin]))
+        parts.append(f'<a href="{html.escape(uri, quote=True)}" rel="noopener noreferrer">{html.escape(reading_text[begin:finish])}</a>')
+        position = finish
+    parts.append(html.escape(reading_text[position:]))
+    return "".join(parts)
 
 
 def language_hint(text: str) -> str:
@@ -2131,48 +2186,56 @@ def pdfium_extract(path: Path, selection: tuple[int, ...] | None = None) -> tupl
         raise RuntimeError("Install pypdfium2 or pypdf before converting PDF files.")
 
 
+def page_native_features(page: Any) -> dict[str, Any]:
+    """The fonts and links one page declares."""
+    resources = page.get("/Resources") or {}
+    if hasattr(resources, "get_object"):
+        resources = resources.get_object()
+    fonts = resources.get("/Font") or {}
+    if hasattr(fonts, "get_object"):
+        fonts = fonts.get_object()
+    font_names: set[str] = set()
+    for font in fonts.values() if hasattr(fonts, "values") else []:
+        font_object = font.get_object() if hasattr(font, "get_object") else font
+        name = font_object.get("/BaseFont") if hasattr(font_object, "get") else None
+        if name:
+            font_names.add(str(name).lstrip("/"))
+    links: list[dict[str, str]] = []
+    for annotation in page.get("/Annots") or []:
+        item = annotation.get_object() if hasattr(annotation, "get_object") else annotation
+        if not hasattr(item, "get") or item.get("/Subtype") != "/Link":
+            continue
+        action = item.get("/A") or {}
+        if hasattr(action, "get_object"):
+            action = action.get_object()
+        uri = action.get("/URI") if hasattr(action, "get") else None
+        if uri:
+            links.append({"uri": str(uri), "kind": "uri"})
+    return {"fonts": sorted(font_names), "links": links, "geometry": "pdfium-text-rectangles"}
+
+
 def native_pdf_features(path: Path, page_numbers: list[int]) -> list[dict[str, Any]]:
     """Collect source-declared links and fonts without inferring geometry.
 
     Keyed by the page's own number rather than its position in the result, so
-    a conversion of part of a document still reads each page's own fonts.
+    a conversion of part of a document still reads each page's own fonts. A
+    page that cannot be read is left empty without costing the ones after it.
     """
-    features = [{"fonts": [], "links": [], "geometry": "pdfium-text-rectangles"} for _ in page_numbers]
+    features: list[dict[str, Any]] = [{"fonts": [], "links": [], "geometry": "pdfium-text-rectangles"} for _ in page_numbers]
     try:
         from pypdf import PdfReader  # type: ignore
 
-        reader = PdfReader(str(path), strict=False)
-        for index, number in enumerate(page_numbers):
-            if not 1 <= number <= len(reader.pages):
-                continue
-            page = reader.pages[number - 1]
-            resources = page.get("/Resources") or {}
-            if hasattr(resources, "get_object"):
-                resources = resources.get_object()
-            fonts = resources.get("/Font") or {}
-            if hasattr(fonts, "get_object"):
-                fonts = fonts.get_object()
-            font_names: list[str] = []
-            for font in fonts.values() if hasattr(fonts, "values") else []:
-                font_object = font.get_object() if hasattr(font, "get_object") else font
-                name = font_object.get("/BaseFont") if hasattr(font_object, "get") else None
-                if name:
-                    font_names.append(str(name).lstrip("/"))
-            links: list[dict[str, str]] = []
-            annotations = page.get("/Annots") or []
-            for annotation in annotations:
-                item = annotation.get_object() if hasattr(annotation, "get_object") else annotation
-                if item.get("/Subtype") != "/Link":
-                    continue
-                action = item.get("/A") or {}
-                if hasattr(action, "get_object"):
-                    action = action.get_object()
-                uri = action.get("/URI") if hasattr(action, "get") else None
-                if uri:
-                    links.append({"uri": str(uri), "kind": "uri"})
-            features[index] = {"fonts": sorted(set(font_names)), "links": links, "geometry": "pdfium-text-rectangles"}
+        pages = PdfReader(str(path), strict=False).pages
+        page_count = len(pages)
     except Exception:
-        pass
+        return features
+    for index, number in enumerate(page_numbers):
+        if not 1 <= number <= page_count:
+            continue
+        try:
+            features[index] = page_native_features(pages[number - 1])
+        except Exception:
+            continue
     return features
 
 
@@ -2191,7 +2254,7 @@ def vision_ocr(path: Path, profile: str) -> tuple[dict[str, Any] | None, Warning
         os.close(descriptor)
         staged_path = Path(staged_name)
         shutil.copyfile(path, staged_path)
-        process = subprocess.run([str(VISION_HELPER), str(staged_path), mode], check=True, capture_output=True, text=True, timeout=90)
+        process = subprocess.run([str(VISION_HELPER), str(staged_path), mode], check=True, capture_output=True, text=True, timeout=VISION_TIMEOUT_SECONDS)
         result = json.loads(process.stdout)
         lines = [line for line in result.get("lines", []) if isinstance(line.get("text"), str) and line["text"].strip()]
         if not lines:
@@ -2243,40 +2306,67 @@ def adaptive_ocr_dpi(page: dict[str, Any]) -> int:
     return 300
 
 
+def bounded_render_scale(page: Any, scale: float) -> float:
+    """The scale asked for, reduced where the page would exceed the pixel limit.
+
+    A PDF states its page size in a few bytes and may state any size it likes,
+    so an unbounded raster lets a tiny file ask for gigabytes.
+    """
+    width, height = page.get_size()
+    pixels = width * height * scale * scale
+    return scale if pixels <= MAX_IMAGE_PIXELS else scale * (MAX_IMAGE_PIXELS / pixels) ** 0.5
+
+
+def ocr_textless_pdf_page(page: Any, page_info: dict[str, Any], profile: str) -> list[WarningRecord]:
+    """Recognise one page from a bounded raster, recording what it yielded."""
+    scale = bounded_render_scale(page, adaptive_ocr_dpi(page_info) / 72)
+    dpi = round(scale * 72)
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as stream:
+        raster_path = Path(stream.name)
+    try:
+        page.render(scale=scale).to_pil().save(raster_path)
+        ocr, warning = vision_ocr(raster_path, profile)
+    finally:
+        raster_path.unlink(missing_ok=True)
+    warnings: list[WarningRecord] = []
+    if warning:
+        warning.page = page_info["number"]
+        warnings.append(warning)
+    if ocr and ocr["text"]:
+        page_info.update({"text": ocr["text"], "method": "apple-vision-ocr", "ocr_confidence": ocr["confidence"], "ocr_lines": ocr["lines"], "raster_dpi": dpi})
+    else:
+        warnings.append(WarningRecord("OCR_NO_TEXT", f"Apple Vision found no readable text after a {dpi} DPI local raster pass.", page=page_info["number"]))
+    return warnings
+
+
 def ocr_textless_pdf_pages(path: Path, pages: list[dict[str, Any]], profile: str) -> list[WarningRecord]:
     """Rasterize only native-text failures and retain the local OCR alternative."""
     if profile == "Fast" or VISION_HELPER is None or not VISION_HELPER.exists():
+        return []
+    textless = [page_info for page_info in pages if not native_health(page_info["text"])["native_text_present"]]
+    if not textless:
         return []
     warnings: list[WarningRecord] = []
     try:
         import pypdfium2 as pdfium  # type: ignore
 
         document = pdfium.PdfDocument(str(path))
-        for page_info in pages:
-            if native_health(page_info["text"])["native_text_present"]:
-                continue
-            page = document[page_info["number"] - 1]
-            dpi = adaptive_ocr_dpi(page_info)
-            bitmap = page.render(scale=dpi / 72)
-            image = bitmap.to_pil()
-            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as stream:
-                image.save(stream.name)
-                raster_path = Path(stream.name)
-            try:
-                ocr, warning = vision_ocr(raster_path, profile)
-            finally:
-                raster_path.unlink(missing_ok=True)
-            page.close()
-            if warning:
-                warning.page = page_info["number"]
-                warnings.append(warning)
-            if ocr and ocr["text"]:
-                page_info.update({"text": ocr["text"], "method": "apple-vision-ocr", "ocr_confidence": ocr["confidence"], "ocr_lines": ocr["lines"], "raster_dpi": dpi})
-            else:
-                warnings.append(WarningRecord("OCR_NO_TEXT", f"Apple Vision found no readable text after a {dpi} DPI local raster pass.", page=page_info["number"]))
-        document.close()
     except Exception as exc:
-        warnings.append(WarningRecord("VISION_PDF_OCR_FAILED", f"A textless PDF page could not be rasterized for local OCR: {exc}"))
+        return [WarningRecord("VISION_PDF_OCR_FAILED", f"A textless PDF could not be opened for local OCR: {exc}")]
+    try:
+        for page_info in textless:
+            # Page by page, so one that cannot be rasterized does not cost
+            # every page after it its recognition.
+            try:
+                page = document[page_info["number"] - 1]
+                try:
+                    warnings.extend(ocr_textless_pdf_page(page, page_info, profile))
+                finally:
+                    page.close()
+            except Exception as exc:
+                warnings.append(WarningRecord("VISION_PDF_OCR_FAILED", f"A textless PDF page could not be rasterized for local OCR: {exc}", page=page_info["number"]))
+    finally:
+        document.close()
     return warnings
 
 
@@ -3068,7 +3158,7 @@ def render_markdown(ir: dict[str, Any]) -> str:
     """
     lines: list[str] = []
     document_name = str(ir.get("document", {}).get("source", {}).get("filename", "Philon document"))
-    lines.extend(["---", f"title: {document_name}", "generated_by: Philon 0.2", "---", ""])
+    lines.extend(["---", f"title: {json.dumps(document_name, ensure_ascii=False)}", "generated_by: Philon 0.2", "---", ""])
     images_by_page = native_images_by_page(ir)
     current_page: str | None = None
     for block in ir["blocks"]:
@@ -3133,7 +3223,7 @@ def render_html(ir: dict[str, Any], include_facsimiles: bool = False) -> str:
             source = block["source"]
             attrs = f'data-philon-id="{block["id"]}" data-philon-page="{block["page"]}" data-philon-confidence="{source["confidence"]}"'
             reading = clean_reading_text(str(block.get("text", "")))
-            content = anchor_links_html(html.escape(reading), reading, block.get("links", []))
+            content = anchor_links_html(reading, block.get("links", []))
             if not content:
                 continue
             if block["type"] == "heading":
@@ -3230,7 +3320,7 @@ def write_machine_package(ir: dict[str, Any], output_dir: Path) -> Path:
         atomic_write_text(pages_dir / f"page-{number:04}.json", json.dumps(page_payload, indent=2, ensure_ascii=False))
         page_markdown = [f"<!-- Philon source page {number} -->", ""]
         for record in page_records:
-            text = str(record["reading_text"])
+            text = escape_page_markdown(str(record["reading_text"]))
             if record["type"] == "heading":
                 page_markdown.extend(["#" * (record["level"] or 2) + " " + text, ""])
             elif record["type"] == "caption":
@@ -3372,22 +3462,32 @@ def render_page_tree_json(ir: dict[str, Any], output_dir: Path) -> list[dict[str
 
 
 def render_chunks(ir: dict[str, Any], target_size: int = 1200) -> list[dict[str, Any]]:
+    """Pack blocks into chunks, each under the headings its first block sits in."""
     chunks: list[dict[str, Any]] = []
     buffer: list[str] = []
     source_ids: list[str] = []
-    heading_path: list[str] = []
+    # Levels are kept beside the texts. Truncating by position alone nested a
+    # section under its own sibling wherever a document skips a level.
+    headings: list[tuple[int, str]] = []
+    chunk_headings: list[str] = []
+
+    def flush() -> None:
+        chunks.append({"id": f"chunk-{len(chunks) + 1}", "text": "\n\n".join(buffer), "source_block_ids": list(source_ids), "heading_path": chunk_headings})
+        buffer.clear()
+        source_ids.clear()
+
     for block in ir["blocks"]:
+        if buffer and sum(len(part) for part in buffer) + len(block["text"]) > target_size:
+            flush()
         if block["type"] == "heading":
             level = block["level"] or 2
-            heading_path = heading_path[:max(0, level - 1)]
-            heading_path.append(block["text"])
-        if sum(len(part) for part in buffer) + len(block["text"]) > target_size and buffer:
-            chunks.append({"id": f"chunk-{len(chunks) + 1}", "text": "\n\n".join(buffer), "source_block_ids": source_ids, "heading_path": heading_path})
-            buffer, source_ids = [], []
+            headings = [entry for entry in headings if entry[0] < level] + [(level, block["text"])]
+        if not buffer:
+            chunk_headings = [text for _, text in headings]
         buffer.append(block["text"])
         source_ids.append(block["id"])
     if buffer:
-        chunks.append({"id": f"chunk-{len(chunks) + 1}", "text": "\n\n".join(buffer), "source_block_ids": source_ids, "heading_path": heading_path})
+        flush()
     return chunks
 
 
@@ -3483,6 +3583,9 @@ def render_source_previews(path: Path, output_dir: Path, page_numbers: list[int]
     These preview assets let the desktop client draw an evidence rectangle over
     the actual source page. They are deliberately rendered at 144 DPI: enough
     for inspection without turning a long document into an unbounded cache.
+
+    Not saved with `optimize=True`: it made encoding the largest single cost of
+    a conversion and returned almost nothing in size on rendered pages.
     """
     preview_dir = output_dir / "assets" / "page-previews"
     preview_dir.mkdir(parents=True, exist_ok=True)
@@ -3508,7 +3611,7 @@ def render_source_previews(path: Path, output_dir: Path, page_numbers: list[int]
                 try:
                     temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
                     try:
-                        page.render(scale=2).to_pil().save(temporary, "PNG", optimize=True)
+                        page.render(scale=bounded_render_scale(page, 2)).to_pil().save(temporary, "PNG")
                         os.replace(temporary, target)
                     finally:
                         temporary.unlink(missing_ok=True)
@@ -3525,7 +3628,7 @@ def render_source_previews(path: Path, output_dir: Path, page_numbers: list[int]
                 image.thumbnail((2400, 2400))
                 temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
                 try:
-                    image.save(temporary, "PNG", optimize=True)
+                    image.save(temporary, "PNG")
                     os.replace(temporary, target)
                 finally:
                     temporary.unlink(missing_ok=True)
@@ -3784,6 +3887,18 @@ def write_output_manifest(output_dir: Path, ir: dict[str, Any], outputs: dict[st
     return manifest_path
 
 
+def csv_cell(value: str) -> str:
+    """One quoted CSV cell that a spreadsheet will not run as a formula.
+
+    Quoting does not stop that: Excel evaluates a quoted `=HYPERLINK(...)` as
+    readily as a bare one. Signs open ordinary measurements far more often than
+    formulas, so `-0.5 (0.2)` is left exactly as the page wrote it.
+    """
+    if re.match(r"\s*(?:[=@]\s*\S|[+-].*(?:[A-Za-z]\(|[|!]))", value, flags=re.DOTALL):
+        value = "'" + value
+    return '"' + value.replace('"', '""') + '"'
+
+
 def write_outputs(ir: dict[str, Any], warnings: list[WarningRecord], timings: list[Timing], output_dir: Path, cached: bool, selected_outputs: Iterable[str] | None = None) -> dict[str, Any]:
     output_dir.mkdir(parents=True, exist_ok=True)
     selected = set(selected_outputs or DEFAULT_OUTPUTS)
@@ -3823,9 +3938,17 @@ def write_outputs(ir: dict[str, Any], warnings: list[WarningRecord], timings: li
     for group in table_export_groups(ir["blocks"]) if "table_csv" in selected else []:
         table_dir.mkdir(exist_ok=True)
         target = table_dir / f"{group['id']}.csv"
-        atomic_write_text(target, "\n".join(",".join('"' + cell.replace('"', '""') + '"' for cell in row) for row in group["rows"]) + "\n")
+        atomic_write_text(target, "\n".join(",".join(csv_cell(cell) for cell in row) for row in group["rows"]) + "\n")
         table_paths.append(str(target))
         table_manifest.append({"path": str(target), "source_block_ids": group["source_block_ids"], "rows": len(group["rows"]), "cross_page": len(group["source_block_ids"]) > 1})
+    if "table_csv" in selected and table_dir.exists():
+        # A review can turn a table back into text. Its old CSV would otherwise
+        # stay in the bundle, listed by nothing and contradicting the rest.
+        for stale in table_dir.glob("*.csv"):
+            if str(stale) not in table_paths:
+                stale.unlink()
+        if not table_paths:
+            (table_dir / "manifest.json").unlink(missing_ok=True)
     exported = {kind: str(path) for kind, path in paths.items() if kind in selected}
     if machine_root is not None:
         exported["machine"] = str(machine_root)
@@ -3841,6 +3964,14 @@ def write_outputs(ir: dict[str, Any], warnings: list[WarningRecord], timings: li
     if "manifest" in selected:
         exported["manifest"] = str(write_output_manifest(output_dir, ir, {key: None for key in selected}))
     return exported
+
+
+#: Recognition that did not happen, as opposed to recognition that found
+#: nothing. A conversion carrying one of these is not evidence worth reusing:
+#: the next attempt may well succeed.
+TRANSIENT_WARNING_CODES = frozenset({
+    "VISION_OCR_FAILED", "VISION_OCR_UNAVAILABLE", "VISION_PDF_OCR_FAILED", "OCR_PACK_NOT_INSTALLED",
+})
 
 
 def cache_path(cache_dir: Path, content_hash: str, profile: str, selection: tuple[int, ...] | None = None) -> Path:
@@ -3877,6 +4008,10 @@ def convert_file(path: Path, profile: str, output_root: Path, cache_root: Path, 
             warnings = [WarningRecord(**warning) for warning in payload["warnings"]]
             timings = [Timing(**timing) for timing in payload["timings"]]
             validate_ir(ir)
+            # The entry is found by content, so it may have been made from
+            # another copy of this file. The evidence is the same; where it
+            # came from, and what the exports are called, are not.
+            ir["document"]["source"].update({"path": str(path), "filename": path.name})
             cached = True
         except (OSError, ValueError, KeyError, TypeError):
             # An entry that cannot be read back, or that this engine no longer
@@ -3890,7 +4025,7 @@ def convert_file(path: Path, profile: str, output_root: Path, cache_root: Path, 
     else:
         report("extracting", 22, "Extracting source structure locally")
         ir, warnings, timings = make_ir(path, profile, selection)
-        if cache_policy != "bypass":
+        if cache_policy != "bypass" and not any(warning.code in TRANSIENT_WARNING_CODES for warning in warnings):
             report("caching", 67, "Saving local conversion evidence")
             cache_root.mkdir(parents=True, exist_ok=True)
             atomic_write_text(cache_file, json.dumps({"ir": ir, "warnings": [asdict(warning) for warning in warnings], "timings": [asdict(timing) for timing in timings]}, ensure_ascii=False))
@@ -4086,7 +4221,7 @@ def repair_crop(source: Path, page: dict[str, Any], block: dict[str, Any], outpu
         document = pdfium.PdfDocument(str(source))
         pdf_page = document[int(page["number"]) - 1]
         try:
-            scale = 300 / 72
+            scale = bounded_render_scale(pdf_page, 300 / 72)
             image = pdf_page.render(scale=scale).to_pil().convert("RGB")
         finally:
             pdf_page.close()
@@ -4257,7 +4392,14 @@ def render_bge_embeddings(chunks: list[dict[str, Any]]) -> tuple[dict[str, Any] 
     environment = os.environ.copy()
     environment.update({"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "HF_HUB_DISABLE_TELEMETRY": "1"})
     try:
-        process = subprocess.run([executable, "--model", str(model), "--prompt", separator.join(chunk["text"] for chunk in chunks), "--embd-separator", separator, "--embd-output-format", "json", "--no-perf"], check=False, capture_output=True, text=True, timeout=240, env=environment)
+        # By file, because a long document does not fit in one argument.
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".txt", delete=False) as stream:
+            prompt_path = Path(stream.name)
+            stream.write(separator.join(chunk["text"] for chunk in chunks))
+        try:
+            process = subprocess.run([executable, "--model", str(model), "--file", str(prompt_path), "--embd-separator", separator, "--embd-output-format", "json", "--no-perf"], check=False, capture_output=True, text=True, timeout=240, env=environment)
+        finally:
+            prompt_path.unlink(missing_ok=True)
         if process.returncode != 0:
             detail = (process.stderr or process.stdout).strip().replace("\n", " ")
             raise RuntimeError(detail[:280] or f"exit {process.returncode}")
@@ -4302,6 +4444,49 @@ def resolve_repair_pack(enabled_model_ids: Iterable[str] | None = None) -> dict[
                     and pack["available_locally"] and pack.get("local_path")):
                 return pack
     return None
+
+
+#: The structures recovered from a page's own drawing. Renderers prefer them to
+#: a block's text, so they describe that text and no other.
+MEASURED_STRUCTURES = ("table", "formula")
+
+
+def replace_block_text(block: dict[str, Any], candidate: dict[str, Any]) -> None:
+    """Put a chosen candidate's text into a block, and make it the one exported.
+
+    The text it replaces is retained first, together with the structure
+    measured from it. That structure is then dropped from the block: renderers
+    prefer it, so leaving it behind meant an edit was recorded, acknowledged,
+    and absent from every export. Restoring the candidate brings it back.
+    """
+    alternatives = block.setdefault("evidence", {}).setdefault("alternatives", [])
+    native = next((item for item in alternatives if item.get("kind") == "native-source"), None)
+    measured = {key: block[key] for key in MEASURED_STRUCTURES if block.get(key)}
+    if native is not None and "block_type" not in native and measured:
+        # Reviewed by an engine that left the structure on the block and kept
+        # the source's text without it. It was measured from that text, so it
+        # is returned there rather than filed under the edit that replaced it.
+        native.update({"block_type": block.get("type"), "block_level": block.get("level"), **measured})
+        for key in measured:
+            block.pop(key)
+        measured = {}
+    # A model that read the same words is not a snapshot of the block: it says
+    # nothing of the structure, so matching text alone does not stand in for one.
+    if not any(item.get("text") == block["text"] and "block_type" in item for item in alternatives):
+        alternatives.append({
+            "text": block["text"], "kind": "native-source" if native is None else "manual-edit", "selected": False,
+            "created_at": now(), "block_type": block.get("type"), "block_level": block.get("level"), **measured,
+        })
+    if candidate["text"] != block["text"] or candidate.get("block_type"):
+        for key in MEASURED_STRUCTURES:
+            block.pop(key, None)
+            if candidate.get(key):
+                block[key] = candidate[key]
+        if candidate.get("block_type"):
+            block["type"], block["level"] = candidate["block_type"], candidate.get("block_level")
+    block["text"] = candidate["text"]
+    for item in alternatives:
+        item["selected"] = item is candidate
 
 
 def blocks_awaiting_repair(ir: dict[str, Any]) -> list[dict[str, Any]]:
@@ -4413,18 +4598,15 @@ def apply_automatic_repairs(ir: dict[str, Any], source: Path, output_dir: Path,
             ))
             continue
         # The source's own words are kept before they are replaced.
-        evidence.setdefault("alternatives", []).append(
-            {"text": block["text"], "kind": "native-source", "selected": False, "created_at": now()}
-        )
+        replace_block_text(block, candidate)
         candidate["selected"] = True
-        evidence.setdefault("alternatives", []).append(candidate)
+        evidence["alternatives"].append(candidate)
         evidence.setdefault("repair_history", []).append({
             "kind": "automatic-local-ocr", "status": "candidate-applied", "at": now(),
             "candidate_kind": candidate["kind"], "repair_mode": repair_mode,
             "source_crop": str(crop_path),
         })
         evidence.setdefault("validation", []).append("automatic-local-repair-applied")
-        block["text"] = text
         block["review"] = {"action": "automatic_repair", "at": now(), "actor": "local-model",
                            "status": "applied", "reason": pack["id"]}
         applied += 1
@@ -4435,6 +4617,21 @@ def apply_automatic_repairs(ir: dict[str, Any], source: Path, output_dir: Path,
             "replaced. The extracted text is retained beside each one and can be restored.",
         ))
     return findings
+
+
+def published_outputs(output_dir: Path) -> set[str] | None:
+    """The exports this conversion was asked for, as its own manifest lists them.
+
+    A review rewrites them, and only them: rewriting the defaults added files
+    to a bundle whose owner had chosen not to have them. Vectors are left as
+    they are, since recomputing them means running a model nobody asked for.
+    """
+    try:
+        declared = json.loads((output_dir / "philon-output-manifest.json").read_text(encoding="utf-8"))["declared_outputs"]
+        selected = {item for item in declared if isinstance(item, str)}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return (selected - {"embeddings"}) | {"ir", "evidence", "manifest"}
 
 
 def action_repair(request: dict[str, Any], progress: Any | None = None) -> dict[str, Any]:
@@ -4471,7 +4668,7 @@ def action_repair(request: dict[str, Any], progress: Any | None = None) -> dict[
     evidence.setdefault("repair_history", []).append({"kind": "manual-local-ocr", "status": "candidate-retained", "at": now(), "candidate_kind": candidate["kind"], "repair_mode": repair_mode, "source_crop": str(crop_path)})
     warnings_path = ir_path.with_name(ir_path.name.replace(".philon.json", ".evidence.json"))
     warnings = [WarningRecord(**item) for item in json.loads(warnings_path.read_text(encoding="utf-8")).get("warnings", [])] if warnings_path.exists() else []
-    outputs = write_outputs(ir, warnings, [Timing("manual-olmocr", 0)], ir_path.parent, cached=False)
+    outputs = write_outputs(ir, warnings, [Timing("manual-olmocr", 0)], ir_path.parent, cached=False, selected_outputs=published_outputs(ir_path.parent))
     if progress:
         progress({"job_id": request.get("job_id"), "percent": 100, "stage": "complete", "message": "Repair candidate is ready", "source_path": str(source)})
     quality_note = " Its format needs review before restoration." if candidate["quality"]["issues"] else " Its format passed deterministic checks; still compare it with the source before restoration."
@@ -4503,8 +4700,7 @@ def action_review(request: dict[str, Any]) -> dict[str, Any]:
         replacement = str(request.get("text", "")).strip()
         if not replacement:
             raise ValueError("An edit requires replacement text.")
-        evidence.setdefault("alternatives", []).append({"text": block["text"], "kind": "native-source", "selected": False})
-        block["text"] = replacement
+        replace_block_text(block, {"text": replacement})
         review["selected_candidate"] = "manual-edit"
     elif action == "restore_candidate":
         alternatives = evidence.get("alternatives", [])
@@ -4517,10 +4713,10 @@ def action_review(request: dict[str, Any]) -> dict[str, Any]:
             selected = alternatives[candidate_index]
         else:
             raise ValueError("The requested retained candidate is no longer available.")
-        block["text"] = selected["text"]
+        replace_block_text(block, selected)
         review["selected_candidate"] = selected.get("kind", "retained-candidate")
         inferred_type, _ = classify_block(block["text"])
-        if inferred_type in {"table", "formula"}:
+        if not selected.get("block_type") and inferred_type in {"table", "formula"}:
             block["type"] = inferred_type
             block["level"] = None
             review["structure_promoted"] = inferred_type
@@ -4536,7 +4732,7 @@ def action_review(request: dict[str, Any]) -> dict[str, Any]:
     if warnings_path.exists():
         report = json.loads(warnings_path.read_text(encoding="utf-8"))
         warnings = [WarningRecord(**item) for item in report.get("warnings", [])]
-    outputs = write_outputs(ir, warnings, [Timing("review-update", 0)], ir_path.parent, cached=False)
+    outputs = write_outputs(ir, warnings, [Timing("review-update", 0)], ir_path.parent, cached=False, selected_outputs=published_outputs(ir_path.parent))
     return {"status": "recorded", "block_id": block_id, "block": block, "review": review, "outputs": outputs}
 
 
@@ -4637,11 +4833,16 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, exp
     await writer.wait_closed()
 
 
+#: The longest request line the bridge reads. asyncio's own default is 64 KiB,
+#: which a batch of a few hundred paths or one long edit already exceeds.
+MAX_REQUEST_BYTES = 16 * 1024 * 1024
+
+
 async def serve(socket_path: Path, token: str) -> None:
     socket_path.parent.mkdir(parents=True, exist_ok=True)
     if socket_path.exists():
         socket_path.unlink()
-    server = await asyncio.start_unix_server(lambda reader, writer: handle(reader, writer, token), path=str(socket_path))
+    server = await asyncio.start_unix_server(lambda reader, writer: handle(reader, writer, token), path=str(socket_path), limit=MAX_REQUEST_BYTES)
     os.chmod(socket_path, 0o600)
     async with server:
         await server.serve_forever()

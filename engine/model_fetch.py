@@ -190,9 +190,10 @@ def download_verified_file(url: str, destination: Path, expected_sha256: str | N
                 f"{destination.name} is {served} bytes on the host and {declared} in the manifest; refusing it."
             )
         total = declared if declared is not None else served
-        temporary = Path(tempfile.mkstemp(prefix=f".{destination.name}.", dir=str(destination.parent))[1])
+        descriptor, temporary_name = tempfile.mkstemp(prefix=f".{destination.name}.", dir=str(destination.parent))
+        temporary = Path(temporary_name)
         try:
-            with open(temporary, "wb") as sink:
+            with open(descriptor, "wb") as sink:
                 while True:
                     chunk = handle.read(CHUNK_BYTES)
                     if not chunk:
