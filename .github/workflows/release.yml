@@ -43,7 +43,7 @@ jobs:
       # the machine this job no longer runs on.
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.10"
+          python-version: "3.12"
       # scripts/package-macos.sh builds and uses .venv, so CI builds the same
       # environment a developer has rather than a system one the script cannot
       # see. PyInstaller collects what it can import, so packaging from a

@@ -69,9 +69,9 @@
     {
       "type": "library",
       "name": "pypdfium2",
-      "version": "5.13.0",
+      "version": "5.16.0",
       "scope": "required",
-      "purl": "pkg:pypi/pypdfium2@5.13.0",
+      "purl": "pkg:pypi/pypdfium2@5.16.0",
       "licenses": [
         {
           "license": {
@@ -89,9 +89,9 @@
     {
       "type": "library",
       "name": "pypdf",
-      "version": "6.16.1",
+      "version": "7.4.2",
       "scope": "required",
-      "purl": "pkg:pypi/pypdf@6.16.1",
+      "purl": "pkg:pypi/pypdf@7.4.2",
       "licenses": [
         {
           "license": {
@@ -109,9 +109,9 @@
     {
       "type": "library",
       "name": "Pillow",
-      "version": "12.3.0",
+      "version": "13.0.0",
       "scope": "required",
-      "purl": "pkg:pypi/pillow@12.3.0",
+      "purl": "pkg:pypi/pillow@13.0.0",
       "licenses": [
         {
           "license": {
@@ -153,9 +153,9 @@
     {
       "type": "library",
       "name": "PyInstaller",
-      "version": "6.18.0",
+      "version": "6.22.3",
       "scope": "excluded",
-      "purl": "pkg:pypi/pyinstaller@6.18.0",
+      "purl": "pkg:pypi/pyinstaller@6.22.3",
       "licenses": [
         {
           "license": {
@@ -173,9 +173,9 @@
     {
       "type": "library",
       "name": "pyinstaller-hooks-contrib",
-      "version": "2026.6",
+      "version": "2026.11",
       "scope": "excluded",
-      "purl": "pkg:pypi/pyinstaller-hooks-contrib@2026.6",
+      "purl": "pkg:pypi/pyinstaller-hooks-contrib@2026.11",
       "licenses": [
         {
           "license": {

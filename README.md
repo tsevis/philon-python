@@ -18,7 +18,7 @@ The application is local-first and offline by default. It has no cloud providers
 
 ## Run locally
 
-Use a Python 3.10+ virtual environment. Installing dependencies is a developer-controlled operation.
+Use a Python 3.11+ virtual environment. Installing dependencies is a developer-controlled operation.
 
 Conversion opens no connection at all, and no document, fragment or filename
 ever leaves the machine. There is exactly **one** thing Philon will fetch, and

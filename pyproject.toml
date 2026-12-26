@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "philon-python"
 version = "0.2.6"
 description = "A local-first evidence-preserving document conversion desktop application"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = {text = "MIT"}
 dependencies = [
   "PySide6>=6.6,<7",

@@ -1627,7 +1627,7 @@ class SourceDeclaredLinkTest(unittest.TestCase):
     def test_html_escaping_survives_anchoring(self):
         links = [{"uri": "https://a.test/?a=1&b=2", "text": "link", "bbox": None}]
         reading = "a <b> & link here"
-        rendered = engine.anchor_links_html(engine.html.escape(reading), reading, links)
+        rendered = engine.anchor_links_html(reading, links)
         self.assertIn("&lt;b&gt; &amp; ", rendered)
         self.assertIn('href="https://a.test/?a=1&amp;b=2"', rendered)
         self.assertNotIn("<b>", rendered)
@@ -3227,6 +3227,222 @@ class ModelFetchTest(unittest.TestCase):
         offending = [line for line in text.splitlines()
                      if re.match(r"^(?:from|import)\s+model_fetch\b", line)]
         self.assertEqual(offending, [])
+
+
+class ExportIntegrityTest(unittest.TestCase):
+    """What a hostile page, a review, or a second copy must not do to an export."""
+
+    PAYLOAD = '<a href="javascript:alert(1)" rel="noopener noreferrer"><img src=x onerror=alert(2)></a>'
+
+    def ir_with(self, *blocks):
+        source = {"confidence": 0.98, "method": "pdfium-native"}
+        return {
+            "philon_ir_version": engine.IR_VERSION,
+            "document": {"id": "sha256:0", "source": {"path": "/x/doc.pdf", "filename": "doc.pdf"}},
+            "pages": [{"id": "page-1", "number": 1, "width": 600, "height": 800, "method": "pdfium-native",
+                       "confidence": 0.98, "route": {"decision": "native-fast-path"}, "block_ids": []}],
+            "blocks": [{"id": f"b{index}", "page": "page-1", "level": None, "source": source, "evidence": {}, **block}
+                       for index, block in enumerate(blocks)],
+        }
+
+    def write_pdf(self, path, sizes=((200, 200),)):
+        from pypdf import PdfWriter
+        writer = PdfWriter()
+        for width, height in sizes:
+            writer.add_blank_page(width=width, height=height)
+        writer.write(str(path))
+
+    def test_markup_a_page_prints_never_reaches_an_export_live(self):
+        link = {"uri": "https://e.com", "text": "Click here"}
+        ir = self.ir_with({"type": "paragraph", "text": f"Click here {self.PAYLOAD}", "links": [link]})
+        rendered = engine.render_html(ir)
+        self.assertNotIn("<img src=x", rendered)
+        self.assertIn('<a href="https://e.com" rel="noopener noreferrer">Click here</a>', rendered)
+        self.assertNotIn("<img src=x", engine.render_markdown(ir))
+
+    def test_a_link_target_cannot_close_itself_in_markdown(self):
+        links = [{"uri": "https://e.com/> ) <img src=x>(a)", "text": "here"}]
+        self.assertEqual(engine.anchor_links_markdown("a < b here", links),
+                         "a < b [here](<https://e.com/%3E%20)%20%3Cimg%20src=x%3E(a)>)")
+
+    def test_a_filename_cannot_add_front_matter(self):
+        ir = self.ir_with()
+        ir["document"]["source"]["filename"] = "a: b\ninjected: yes.pdf"
+        self.assertNotIn("\ninjected:", engine.render_markdown(ir))
+
+    def test_csv_disarms_formulas_and_leaves_measurements_alone(self):
+        for armed in ('=HYPERLINK("http://x","y")', "@SUM(1)", "+cmd|' /C calc'!A0", "-SUM(1)"):
+            self.assertTrue(engine.csv_cell(armed).startswith("\"'"), armed)
+        for plain in ("-0.5 (0.2)", "+3.2%", "-", "=", "a=b", "\u22121"):
+            self.assertEqual(engine.csv_cell(plain), f'"{plain}"')
+
+    def test_an_edit_to_a_recovered_structure_reaches_the_exports_and_can_be_undone(self):
+        table = {"rows": [["OLD", "B"], ["1", "2"]], "spans": []}
+        ir = self.ir_with({"type": "table", "text": "OLD B 1 2", "table": table},
+                          {"type": "formula", "text": "x2", "formula": {"typeset": "x^{2}"}})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "doc.philon.json"
+            engine.write_outputs(ir, [], [], root, cached=False)
+            self.assertEqual(len(list((root / "tables").glob("*.csv"))), 1)
+
+            def review(block_id, action, **extra):
+                engine.action_review({"ir_path": str(path), "block_id": block_id, "review_action": action, **extra})
+                return (root / "doc.md").read_text() + (root / "doc.html").read_text()
+
+            self.assertEqual(review("b0", "edit", text="CORRECTED").count("CORRECTED"), 2)
+            self.assertEqual(review("b1", "edit", text="y = 3").count("y = 3"), 2)
+            self.assertEqual(list((root / "tables").glob("*.csv")), [])
+            self.assertIn("| OLD | B |", review("b0", "restore_candidate", candidate_index=0))
+            self.assertIn("x^{2}", review("b1", "restore_candidate", candidate_index=0))
+            block = json.loads(path.read_text())["blocks"][0]
+            self.assertEqual([item["selected"] for item in block["evidence"]["alternatives"]], [True, False])
+
+    def test_restoring_the_source_brings_its_table_back_whatever_was_retained(self):
+        table = {"rows": [["OLD", "B"], ["1", "2"]], "spans": []}
+        # Left by an engine that kept the table on the block it had edited.
+        edited_before = {"type": "table", "text": "EDITED", "table": table,
+                         "evidence": {"alternatives": [{"text": "OLD B 1 2", "kind": "native-source", "selected": False}]}}
+        engine.replace_block_text(edited_before, edited_before["evidence"]["alternatives"][0])
+        self.assertEqual((edited_before["text"], edited_before.get("table")), ("OLD B 1 2", table))
+        self.assertNotIn("table", edited_before["evidence"]["alternatives"][1])
+        # A model that read exactly the source's words is not a copy of its table.
+        repaired = {"type": "table", "text": "OLD B 1 2", "table": table,
+                    "evidence": {"alternatives": [{"text": "OLD B 1 2", "kind": "model"}]}}
+        engine.replace_block_text(repaired, {"text": "EDITED"})
+        native = next(item for item in repaired["evidence"]["alternatives"] if item["kind"] == "native-source")
+        engine.replace_block_text(repaired, native)
+        self.assertEqual(repaired.get("table"), table)
+
+    def test_markdown_syntax_a_page_prints_makes_no_link_or_image(self):
+        self.assertNotIn("](", engine.anchor_links_markdown("[x](javascript:alert(1)) ![y](https://t.example/p.png)", []))
+        links = [{"uri": "https://e.com/a\\", "text": "here"}]
+        self.assertEqual(engine.anchor_links_markdown("Look!here", links), "Look&#33;[here](https://e.com/a%5C)")
+
+    def test_choosing_a_model_candidate_retains_the_source_text(self):
+        ir = self.ir_with({"type": "paragraph", "text": "source words",
+                           "evidence": {"alternatives": [{"kind": "model", "text": "model words", "selected": False}]}})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            engine.write_outputs(ir, [], [], root, cached=False)
+            reply = engine.action_review({"ir_path": str(root / "doc.philon.json"), "block_id": "b0",
+                                          "review_action": "restore_candidate", "candidate_index": 0})
+        self.assertIn("source words", [item["text"] for item in reply["block"]["evidence"]["alternatives"]])
+
+    def test_a_review_rewrites_only_the_outputs_the_conversion_was_asked_for(self):
+        ir = self.ir_with({"type": "paragraph", "text": "words"})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            engine.write_outputs(ir, [], [], root, False, ["markdown", "ir", "manifest"])
+            engine.action_review({"ir_path": str(root / "doc.philon.json"), "block_id": "b0", "review_action": "accept"})
+            self.assertFalse((root / "doc.html").exists())
+            self.assertTrue((root / "doc.md").exists())
+
+    def test_a_copy_of_a_cached_document_keeps_its_own_name(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_pdf(root / "alpha.pdf")
+            (root / "beta.pdf").write_bytes((root / "alpha.pdf").read_bytes())
+            for name in ("alpha", "beta"):
+                reply = engine.convert_file(root / f"{name}.pdf", "Fast", root / "out", root / "cache")
+            self.assertTrue(reply["cache_hit"])
+            self.assertTrue(reply["outputs"]["markdown"].endswith("/beta.md"))
+            saved = json.loads(Path(reply["outputs"]["ir"]).read_text())
+            self.assertEqual(saved["document"]["source"]["path"], str(root / "beta.pdf"))
+
+    def test_a_recognition_failure_is_not_remembered(self):
+        failed = [engine.WarningRecord("VISION_OCR_FAILED", "timed out", page=1)]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_pdf(root / "scan.pdf")
+            with unittest.mock.patch.object(engine, "ocr_textless_pdf_pages", return_value=failed):
+                engine.convert_file(root / "scan.pdf", "Balanced", root / "out", root / "cache", outputs=["ir"])
+            again = engine.convert_file(root / "scan.pdf", "Balanced", root / "out", root / "cache", outputs=["ir"])
+        self.assertFalse(again["cache_hit"])
+
+    def test_a_declared_page_size_cannot_demand_an_unbounded_raster(self):
+        page = unittest.mock.Mock()
+        page.get_size.return_value = (14400, 14400)
+        scale = engine.bounded_render_scale(page, 300 / 72)
+        self.assertLessEqual((14400 * scale) ** 2, engine.MAX_IMAGE_PIXELS * 1.001)
+        page.get_size.return_value = (612, 792)
+        self.assertEqual(engine.bounded_render_scale(page, 2), 2)
+
+    def test_one_page_that_cannot_be_recognised_does_not_cost_the_next(self):
+        pages = [{"number": 1, "text": "", "width": 200, "height": 200}, {"number": 2, "text": "", "width": 200, "height": 200}]
+        read = ({"text": "second", "confidence": 0.9, "lines": []}, None)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "scan.pdf"
+            self.write_pdf(path, ((200, 200), (200, 200)))
+            with unittest.mock.patch.object(engine, "VISION_HELPER", path), \
+                    unittest.mock.patch.object(engine, "vision_ocr", side_effect=[ValueError("bad page"), read]):
+                warnings = engine.ocr_textless_pdf_pages(path, pages, "Balanced")
+        self.assertEqual([warning.page for warning in warnings], [1])
+        self.assertEqual(pages[1]["text"], "second")
+
+    def test_a_malformed_link_costs_only_itself(self):
+        from pypdf import PdfWriter
+        from pypdf.generic import ArrayObject, DictionaryObject, FloatObject, NameObject, TextStringObject
+
+        def link(rect):
+            action = DictionaryObject({NameObject("/S"): NameObject("/URI"), NameObject("/URI"): TextStringObject("https://e.com")})
+            return DictionaryObject({NameObject("/Subtype"): NameObject("/Link"), NameObject("/A"): action, NameObject("/Rect"): ArrayObject(rect)})
+
+        good = [FloatObject(value) for value in (1, 1, 50, 50)]
+        writer = PdfWriter()
+        for annotations in ([link([NameObject("/Bad"), *good[1:]]), link(good)], [link(good)]):
+            writer.add_blank_page(width=200, height=200)[NameObject("/Annots")] = ArrayObject(annotations)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "links.pdf"
+            writer.write(str(path))
+            self.assertEqual([len(found) for found in engine.pdf_link_annotations(path, 2)], [1, 1])
+
+    def test_an_unreadable_page_costs_only_its_own_features(self):
+        from pypdf import PdfWriter
+        from pypdf.generic import DictionaryObject, NameObject, NumberObject
+
+        writer = PdfWriter()
+        for font in (NumberObject(7), DictionaryObject({NameObject("/F1"): DictionaryObject({NameObject("/BaseFont"): NameObject("/Charter")})})):
+            page = writer.add_blank_page(width=200, height=200)
+            page[NameObject("/Resources")] = NumberObject(7) if font == 7 else DictionaryObject({NameObject("/Font"): font})
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "fonts.pdf"
+            writer.write(str(path))
+            self.assertEqual([page["fonts"] for page in engine.native_pdf_features(path, [1, 2])], [[], ["Charter"]])
+
+    def test_a_chunk_is_filed_under_the_headings_it_starts_in(self):
+        blocks = [{"type": "heading", "level": 2, "text": "ONE"}, {"type": "paragraph", "text": "a" * 40},
+                  {"type": "heading", "level": 2, "text": "TWO"}, {"type": "paragraph", "text": "b" * 40}]
+        chunks = engine.render_chunks(self.ir_with(*blocks), target_size=45)
+        self.assertEqual([chunk["heading_path"] for chunk in chunks], [["ONE"], ["TWO"]])
+
+    def test_the_bridge_reads_a_request_longer_than_the_asyncio_default(self):
+        import asyncio
+
+        async def ask():
+            # Under /tmp because a Unix socket path is limited to 104 bytes.
+            with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+                socket_path = Path(directory) / "s"
+                server = asyncio.ensure_future(engine.serve(socket_path, "token"))
+                while not socket_path.exists() and not server.done():
+                    await asyncio.sleep(0.01)
+                reader, writer = await asyncio.open_unix_connection(str(socket_path), limit=1 << 20)
+                writer.write(json.dumps({"action": "health", "token": "token", "padding": "x" * 200_000}).encode() + b"\n")
+                reply = json.loads(await asyncio.wait_for(reader.readline(), 10))
+                writer.close()
+                server.cancel()
+                return reply
+
+        self.assertTrue(asyncio.run(ask())["ok"])
+
+    def test_a_model_download_closes_its_temporary_file(self):
+        import model_fetch
+        with tempfile.TemporaryDirectory() as directory:
+            before = len(os.listdir("/dev/fd"))
+            for index in range(5):
+                with unittest.mock.patch.object(model_fetch, "_open_checked", return_value=FakeResponse(b"data")):
+                    model_fetch.download_verified_file("https://huggingface.co/x", Path(directory) / f"{index}.bin", None)
+            self.assertEqual(len(os.listdir("/dev/fd")), before)
 
 
 class _RedirectingOpener:
