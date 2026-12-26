@@ -1,6 +1,6 @@
 # Python release checklist
 
-1. Create a clean Python 3.10+ environment and install `requirements-build.txt`.
+1. Create a clean Python 3.11+ environment and install `requirements-build.txt`.
    `scripts/verify-release.sh` builds `.venv` from `requirements.txt` if it is
    absent, so what is verified is the set of versions the application bundle
    actually carries rather than whatever is on `PATH`.
