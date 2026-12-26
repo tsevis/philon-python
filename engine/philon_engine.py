@@ -3974,6 +3974,10 @@ TRANSIENT_WARNING_CODES = frozenset({
 })
 
 
+def recognition_failed(warnings: Iterable[WarningRecord]) -> bool:
+    return any(warning.code in TRANSIENT_WARNING_CODES for warning in warnings)
+
+
 def cache_path(cache_dir: Path, content_hash: str, profile: str, selection: tuple[int, ...] | None = None) -> Path:
     """Name a cache entry after everything that decides what is inside it.
 
@@ -4008,6 +4012,9 @@ def convert_file(path: Path, profile: str, output_root: Path, cache_root: Path, 
             warnings = [WarningRecord(**warning) for warning in payload["warnings"]]
             timings = [Timing(**timing) for timing in payload["timings"]]
             validate_ir(ir)
+            if recognition_failed(warnings):
+                # Builds before 0.2.7 stored these.
+                raise ValueError("The entry records a failed recognition.")
             # The entry is found by content, so it may have been made from
             # another copy of this file. The evidence is the same; where it
             # came from, and what the exports are called, are not.
@@ -4025,7 +4032,7 @@ def convert_file(path: Path, profile: str, output_root: Path, cache_root: Path, 
     else:
         report("extracting", 22, "Extracting source structure locally")
         ir, warnings, timings = make_ir(path, profile, selection)
-        if cache_policy != "bypass" and not any(warning.code in TRANSIENT_WARNING_CODES for warning in warnings):
+        if cache_policy != "bypass" and not recognition_failed(warnings):
             report("caching", 67, "Saving local conversion evidence")
             cache_root.mkdir(parents=True, exist_ok=True)
             atomic_write_text(cache_file, json.dumps({"ir": ir, "warnings": [asdict(warning) for warning in warnings], "timings": [asdict(timing) for timing in timings]}, ensure_ascii=False))

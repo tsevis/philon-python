@@ -3360,6 +3360,17 @@ class ExportIntegrityTest(unittest.TestCase):
             again = engine.convert_file(root / "scan.pdf", "Balanced", root / "out", root / "cache", outputs=["ir"])
         self.assertFalse(again["cache_hit"])
 
+    def test_a_failure_an_older_build_remembered_is_not_reused(self):
+        failed = [engine.WarningRecord("VISION_OCR_FAILED", "timed out", page=1)]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_pdf(root / "scan.pdf")
+            with unittest.mock.patch.object(engine, "TRANSIENT_WARNING_CODES", frozenset()), \
+                    unittest.mock.patch.object(engine, "ocr_textless_pdf_pages", return_value=failed):
+                engine.convert_file(root / "scan.pdf", "Balanced", root / "out", root / "cache", outputs=["ir"])
+            again = engine.convert_file(root / "scan.pdf", "Balanced", root / "out", root / "cache", outputs=["ir"])
+        self.assertFalse(again["cache_hit"])
+
     def test_a_declared_page_size_cannot_demand_an_unbounded_raster(self):
         page = unittest.mock.Mock()
         page.get_size.return_value = (14400, 14400)
